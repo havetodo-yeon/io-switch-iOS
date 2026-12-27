@@ -30,11 +30,18 @@ struct Configuration: Codable, Equatable, Identifiable {
         return name.isEmpty ? "스위치 \(channel.rawValue)" : name
     }
 
-    func command(_ channel: Channel, _ power: Power) -> Data {
-        let physical = swap ? channel.other : channel
+    func mappedChannel(_ channel: Channel) -> Channel {
+        swap ? channel.other : channel
+    }
+
+    func mappedPower(_ power: Power, for channel: Channel) -> Power {
         let invert = channel == .first ? invertFirst : invertSecond
+        return invert ? power.opposite : power
+    }
+
+    func command(_ channel: Channel, _ power: Power) -> Data {
         let byte: UInt8
-        switch (physical, invert ? power.opposite : power) {
+        switch (mappedChannel(channel), mappedPower(power, for: channel)) {
         case (.first, .on): byte = 0x00
         case (.first, .off): byte = 0x01
         case (.second, .on): byte = alternateOn ? 0x05 : 0x02
@@ -52,10 +59,12 @@ struct Candidate: Identifiable, Equatable {
 
 enum Request: Equatable {
     case scan, verify(Candidate), power(Channel, Power), battery
+    case schedules(ScheduleOperation)
 }
 
 enum Response {
     case found(Candidate), scanEnded, verified, written(acknowledged: Bool), level(Int)
+    case schedules(ScheduleSnapshot)
     case failure(String)
 }
 
@@ -81,6 +90,9 @@ final class Switcher {
     private(set) var pending: Request?
     private(set) var last: [Channel: Receipt] = [:]
     private(set) var battery: (level: Int, time: Date)?
+    private(set) var schedules: ScheduleSnapshot?
+    private(set) var scheduleNotice: String?
+    private var previewSchedules: [Schedule] = []
     private(set) var demo = false
     var error: String?
 
@@ -115,9 +127,37 @@ final class Switcher {
         run(.battery)
     }
 
+    func loadSchedules() {
+        guard device != nil, pending == nil else { return }
+        schedules = nil
+        scheduleNotice = nil
+        run(.schedules(.load))
+    }
+
+    func syncClock() {
+        guard device != nil, pending == nil else { return }
+        scheduleNotice = nil
+        run(.schedules(.syncClock))
+    }
+
+    func updateSchedule(_ change: ScheduleChange) {
+        guard device != nil, pending == nil, let schedules else { return }
+        scheduleNotice = nil
+        do {
+            _ = try change.applying(to: schedules.items)
+            run(.schedules(.change(change, original: schedules.items)))
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     func save(_ config: Configuration) {
         guard device?.id == config.id, pending == nil else { return }
-        if device != config { last = [:] }
+        if device != config {
+            last = [:]
+            schedules = nil
+            scheduleNotice = nil
+        }
         device = config
         if !demo {
             defaults.set(try? JSONEncoder().encode(config), forKey: Self.storageKey)
@@ -141,10 +181,14 @@ final class Switcher {
         candidates = []
         last = [:]
         battery = nil
+        schedules = nil
+        previewSchedules = []
+        scheduleNotice = nil
     }
 
     func cancel() {
         radio.cancel()
+        if case .schedules = pending { schedules = nil }
         pending = nil
         error = nil
     }
@@ -155,6 +199,16 @@ final class Switcher {
         if demo {
             if case .power = request { finish(.written(acknowledged: true)) }
             if request == .battery { finish(.level(82)) }
+            if case .schedules(let operation) = request {
+                do {
+                    if case .change(let change, _) = operation {
+                        previewSchedules = try change.applying(to: previewSchedules)
+                    }
+                    finish(.schedules(ScheduleSnapshot(items: previewSchedules, clock: DeviceTime().clock)))
+                } catch {
+                    finish(.failure(error.localizedDescription))
+                }
+            }
             return
         }
         radio.start(request, device: device) { [weak self] response in
@@ -173,7 +227,16 @@ final class Switcher {
         pending = nil
         switch (request, response) {
         case (_, .failure(let message)):
+            if case .schedules = request { schedules = nil }
             error = message
+        case (.schedules(let operation), .schedules(let snapshot)):
+            schedules = snapshot
+            switch operation {
+            case .load: scheduleNotice = nil
+            case .syncClock: scheduleNotice = demo ? "체험용 시간을 맞췄어요." : "본체 시간을 맞췄어요."
+            case .change(.put, _): scheduleNotice = demo ? "체험용 예약을 저장했어요." : "본체에 예약을 저장했어요."
+            case .change(.remove, _): scheduleNotice = demo ? "체험용 예약을 삭제했어요." : "본체에서 예약을 삭제했어요."
+            }
         case (.verify(let candidate), .verified):
             let config = Configuration(id: candidate.id, advertisedName: candidate.name)
             device = config

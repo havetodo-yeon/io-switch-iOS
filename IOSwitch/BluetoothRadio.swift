@@ -6,6 +6,11 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
     static let service = CBUUID(string: "150B")
     static let control = CBUUID(string: "15BA")
     static let battery = CBUUID(string: "15AA")
+    static let timerService = CBUUID(string: "150C")
+    static let infoService = CBUUID(string: "150E")
+    static let timerTable = CBUUID(string: "25CA")
+    static let timerOperation = CBUUID(string: "15CA")
+    static let deviceClock = CBUUID(string: "45EA")
 
     static func matches(name: String, services: [CBUUID]) -> Bool {
         name.uppercased().contains("SWITCHER") || services.contains(service)
@@ -26,6 +31,9 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
     private var remaining = 0
     private var started = false
     private var writeIssued = false
+    private var transfer: ScheduleTransfer?
+    private var scheduleChars: [CBUUID: CBCharacteristic] = [:]
+    private var deferredRead: Task<Void, Never>?
 
     private var targetID: UUID? {
         if case .verify(let candidate) = request { return candidate.id }
@@ -37,6 +45,9 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
         self.request = request
         self.config = device
         self.receive = receive
+        if case .schedules(let operation) = request, let device {
+            transfer = ScheduleTransfer(operation: operation, device: device)
+        }
         central = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionShowPowerAlertKey: false])
         timeout(after: 30, result: .failure("Bluetooth 권한을 확인하고 다시 시도해 주세요."))
@@ -45,6 +56,10 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
     func cancel() {
         timer?.cancel()
         timer = nil
+        deferredRead?.cancel()
+        deferredRead = nil
+        transfer = nil
+        scheduleChars = [:]
         central?.delegate = nil
         peripheral?.delegate = nil
         if central?.state == .poweredOn {
@@ -64,8 +79,13 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
 
     private func finish(_ response: Response) {
         let callback = receive
+        let wasSaving = transfer?.step == .verifyTable || (transfer != nil && writeIssued)
         cancel()
-        callback?(response)
+        if case .failure = response, wasSaving {
+            callback?(.failure("변경 결과를 확인하지 못했어요. 본체에 반영됐을 수 있으니 예약을 다시 조회해 주세요."))
+        } else {
+            callback?(response)
+        }
     }
 
     private func timeout(after seconds: Double, result: Response) {
@@ -140,7 +160,11 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard central === self.central, peripheral === self.peripheral else { return }
         timeout(after: 8, result: .failure("스위처가 응답하지 않아요. 가까이에서 다시 시도해 주세요."))
-        peripheral.discoverServices(request == .battery ? nil : [Self.service])
+        if transfer != nil {
+            peripheral.discoverServices([Self.timerService, Self.infoService])
+        } else {
+            peripheral.discoverServices(request == .battery ? nil : [Self.service])
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
@@ -155,6 +179,21 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard peripheral === self.peripheral else { return }
+        if transfer != nil {
+            let services = (peripheral.services ?? []).filter {
+                $0.uuid == Self.timerService || $0.uuid == Self.infoService
+            }
+            guard error == nil, services.contains(where: { $0.uuid == Self.timerService }) else {
+                finish(.failure("이 기기에서 내장 예약 서비스를 찾지 못했어요."))
+                return
+            }
+            remaining = services.count
+            for service in services {
+                let ids = service.uuid == Self.timerService ? [Self.timerTable, Self.timerOperation] : [Self.deviceClock]
+                peripheral.discoverCharacteristics(ids, for: service)
+            }
+            return
+        }
         let battery = request == .battery
         let services = (peripheral.services ?? []).filter { battery || $0.uuid == Self.service }
         guard error == nil, !services.isEmpty else {
@@ -172,6 +211,30 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
         guard peripheral === self.peripheral, target == nil, let request else { return }
         let battery = request == .battery
         remaining -= 1
+        if let transfer {
+            if error == nil {
+                for item in service.characteristics ?? [] {
+                    let valid = service.uuid == Self.timerService
+                        ? item.uuid == Self.timerTable || item.uuid == Self.timerOperation
+                        : service.uuid == Self.infoService && item.uuid == Self.deviceClock
+                    if valid { scheduleChars[item.uuid] = item }
+                }
+            }
+            guard remaining == 0 else { return }
+            if case .change = transfer.operation,
+               !canWrite(scheduleChars[Self.timerOperation]) {
+                finish(.failure("본체에서 예약 쓰기 기능을 찾지 못했어요."))
+                return
+            }
+            if transfer.operation.needsClock,
+               !canWrite(scheduleChars[Self.deviceClock]) ||
+               scheduleChars[Self.deviceClock]?.properties.contains(.read) != true {
+                finish(.failure("본체 시간을 설정하고 확인할 수 없어요."))
+                return
+            }
+            runScheduleStep(peripheral)
+            return
+        }
         guard error == nil, let characteristic = service.characteristics?.first(where: {
             if battery { return $0.uuid == Self.battery && $0.properties.contains(.read) }
             return service.uuid == Self.service && $0.uuid == Self.control &&
@@ -187,7 +250,68 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
         case .verify: finish(.verified)
         case .battery: peripheral.readValue(for: characteristic)
         case .power: writeIfReady(peripheral)
-        case .scan: break
+        case .scan, .schedules: break
+        }
+    }
+
+    private func canWrite(_ item: CBCharacteristic?) -> Bool {
+        guard let item else { return false }
+        return !item.properties.isDisjoint(with: [.write, .writeWithoutResponse])
+    }
+
+    private func runScheduleStep(_ peripheral: CBPeripheral) {
+        guard let transfer else { return }
+        let id: CBUUID
+        var data: Data?
+        switch transfer.step {
+        case .readTable, .verifyTable: id = Self.timerTable
+        case .readClock: id = Self.deviceClock
+        case .writeClock(let time):
+            id = Self.deviceClock
+            data = time
+        case .writeTimer(let mutation):
+            id = Self.timerOperation
+            data = mutation
+        case .finished(let snapshot):
+            finish(.schedules(snapshot))
+            return
+        }
+        timeout(after: 8, result: .failure("예약 통신 시간이 초과됐어요."))
+        guard let item = scheduleChars[id], data != nil || item.properties.contains(.read) else {
+            if id == Self.deviceClock && !transfer.operation.needsClock {
+                advanceSchedule(peripheral)
+            } else {
+                finish(.failure("스위처에서 예약 데이터를 읽을 수 없어요."))
+            }
+            return
+        }
+        target = item
+        guard let data else {
+            peripheral.readValue(for: item)
+            return
+        }
+        let ack = item.properties.contains(.write)
+        guard !writeIssued, ack || peripheral.canSendWriteWithoutResponse else { return }
+        writeIssued = true
+        peripheral.writeValue(data, for: item, type: ack ? .withResponse : .withoutResponse)
+        if !ack {
+            // A write without a response is never considered success on its own.
+            deferredRead = Task { [weak self, weak peripheral] in
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self, let peripheral, peripheral === self.peripheral else { return }
+                self.advanceSchedule(peripheral)
+            }
+        }
+    }
+
+    private func advanceSchedule(_ peripheral: CBPeripheral, value: Data = Data()) {
+        do {
+            try transfer?.advance(value: value)
+            writeIssued = false
+            target = nil
+            runScheduleStep(peripheral)
+        } catch {
+            finish(.failure(error.localizedDescription))
         }
     }
 
@@ -209,18 +333,48 @@ final class BluetoothRadio: NSObject, Radio, @preconcurrency CBCentralManagerDel
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         guard peripheral === self.peripheral else { return }
+        if let transfer {
+            switch transfer.step {
+            case .writeClock, .writeTimer:
+                if !writeIssued { runScheduleStep(peripheral) }
+            default: break
+            }
+            return
+        }
         writeIfReady(peripheral)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard peripheral === self.peripheral, characteristic === target, writeIssued else { return }
+        if transfer != nil {
+            guard error == nil else {
+                finish(.failure("본체에 쓰는 중 오류가 발생했어요."))
+                return
+            }
+            advanceSchedule(peripheral)
+            return
+        }
         finish(error == nil ? .written(acknowledged: true) : .failure("명령 전송을 확인하지 못했어요. 조명을 확인해 주세요."))
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard peripheral === self.peripheral, characteristic === target, request == .battery else { return }
+        guard peripheral === self.peripheral, characteristic === target else { return }
+        if let transfer {
+            guard !writeIssued else { return }
+            if error != nil || characteristic.value == nil {
+                if characteristic.uuid == Self.deviceClock && !transfer.operation.needsClock {
+                    advanceSchedule(peripheral)
+                } else {
+                    finish(.failure("스위처에서 데이터를 읽지 못했어요."))
+                }
+                return
+            }
+            advanceSchedule(peripheral, value: characteristic.value ?? Data())
+            return
+        }
+        guard request == .battery else { return }
         guard error == nil, let value = Self.batteryLevel(characteristic.value) else {
             finish(.failure("배터리 잔량을 확인하지 못했어요."))
             return

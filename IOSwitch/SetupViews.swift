@@ -147,7 +147,7 @@ struct SettingsView: View {
                     dismiss()
                 }
             } message: {
-                Text("iPhone에 저장한 기기 정보와 설정만 지웁니다. 스위처 본체의 설정은 유지됩니다.")
+                Text("iPhone에서만 기기 정보를 지웁니다. 본체에 저장한 예약은 계속 실행됩니다. 원치 않는 예약은 먼저 예약 화면에서 꺼 주세요.")
             }
         }
     }

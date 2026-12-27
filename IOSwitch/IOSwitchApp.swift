@@ -18,6 +18,7 @@ struct RemoteView: View {
     @Environment(\.scenePhase) private var phase
     @State private var showSearch = false
     @State private var editing: Configuration?
+    @State private var scheduleDevice: Configuration?
 
     @ViewBuilder private var content: some View {
         if let device = switcher.device {
@@ -41,7 +42,7 @@ struct RemoteView: View {
     }
 
     private var showingError: Binding<Bool> {
-        Binding(get: { switcher.error != nil && !showSearch },
+        Binding(get: { switcher.error != nil && !showSearch && scheduleDevice == nil },
                 set: { if !$0 { switcher.error = nil } })
     }
 
@@ -52,6 +53,9 @@ struct RemoteView: View {
         }
         .sheet(item: $editing) { config in
             SettingsView(switcher: switcher, config: config)
+        }
+        .sheet(item: $scheduleDevice) { device in
+            SchedulesView(switcher: switcher, device: device)
         }
         .onChange(of: phase) { _, phase in
             if phase == .background {
@@ -112,6 +116,15 @@ struct RemoteView: View {
         HStack {
             Text("내 스위처").font(.largeTitle.bold())
             Spacer()
+            Button { scheduleDevice = device } label: {
+                Label("예약", systemImage: "clock")
+                    .font(.headline)
+                    .padding(.horizontal, 15)
+                    .frame(minHeight: 44)
+                    .background(Color.panel, in: Capsule())
+            }
+            .accessibilityIdentifier("schedules")
+            .disabled(switcher.pending != nil)
             Button { editing = device } label: {
                 Image(systemName: "gearshape")
                     .font(.title3)

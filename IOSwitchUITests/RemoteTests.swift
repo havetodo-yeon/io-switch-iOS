@@ -1,6 +1,58 @@
 import XCTest
 
 final class RemoteTests: XCTestCase {
+    @MainActor func testScheduleLifecycleInPreview() {
+        let app = XCUIApplication()
+        app.launchArguments += ["-AppleLanguages", "(ko)", "-AppleLocale", "ko_KR"]
+        app.launch()
+        guard app.buttons["preview"].waitForExistence(timeout: 8) else {
+            XCTFail("체험 모드에서만 예약을 테스트합니다.")
+            return
+        }
+        app.buttons["preview"].tap()
+        app.buttons["schedules"].tap()
+        app.buttons["addSchedule"].tap()
+        app.segmentedControls["scheduleChannel"].buttons["책상등"].tap()
+        app.segmentedControls["schedulePower"].buttons["끄기"].tap()
+        app.buttons["평일"].tap()
+        app.pickerWheels.element(boundBy: 0).adjust(toPickerWheelValue: "23시")
+        app.pickerWheels.element(boundBy: 1).adjust(toPickerWheelValue: "30분")
+        let editor = XCTAttachment(screenshot: app.screenshot())
+        editor.name = "ScheduleEditor"
+        editor.lifetime = .keepAlways
+        add(editor)
+        app.buttons["saveSchedule"].tap()
+        let item = app.buttons["schedule-0"]
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        for value in ["책상등", "끄기", "평일", "23:30"] {
+            XCTAssertTrue(item.label.contains(value), item.label)
+        }
+        let list = XCTAttachment(screenshot: app.screenshot())
+        list.name = "Schedules"
+        list.lifetime = .keepAlways
+        add(list)
+        let enabled = app.switches["enabled-0"]
+        enabled.tap()
+        XCTAssertEqual(enabled.value as? String, "0")
+        enabled.tap()
+        XCTAssertEqual(enabled.value as? String, "1")
+        item.tap()
+        app.buttons["주말"].tap()
+        app.buttons["saveSchedule"].tap()
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        XCTAssertTrue(item.label.contains("주말"), item.label)
+        app.buttons["syncClock"].tap()
+        app.buttons["closeSchedules"].tap()
+        app.buttons["schedules"].tap()
+        item.tap()
+        app.buttons["deleteSchedule"].tap()
+        app.buttons["삭제"].tap()
+        XCTAssertTrue(app.buttons["addSchedule"].waitForExistence(timeout: 5))
+        XCTAssertFalse(item.exists)
+        app.buttons["closeSchedules"].tap()
+        app.buttons["exitDemo"].tap()
+    }
+
     @MainActor func testTwoSwitchesInPreview() {
         let app = XCUIApplication()
         app.launchArguments += ["-AppleLanguages", "(ko)", "-AppleLocale", "ko_KR"]

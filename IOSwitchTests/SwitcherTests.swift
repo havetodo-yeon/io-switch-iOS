@@ -131,6 +131,36 @@ struct SwitcherTests {
         #expect(model.pending == nil)
     }
 
+    @Test func reservationsRequireAConfirmedReadAndBlockConcurrentWrites() {
+        let model = registered()
+        let existing = Schedule(id: 4)
+        let addition = Schedule(id: 0, channel: .second, power: .off)
+        let snapshot = ScheduleSnapshot(items: [existing], clock: Data([1, 9, 0]))
+        model.updateSchedule(.put(addition))
+        #expect(model.pending == nil)
+        model.loadSchedules()
+        #expect(model.pending == .schedules(.load))
+        radio.reply(.schedules(snapshot))
+        model.updateSchedule(.put(addition))
+        model.readBattery()
+        model.send(.first, .on)
+        #expect(model.pending == .schedules(.change(.put(addition), original: [existing])))
+        #expect(model.schedules == snapshot)
+        #expect(model.scheduleNotice == nil)
+        radio.reply(.failure("확인 실패"))
+        #expect(model.schedules == nil)
+        #expect(model.scheduleNotice == nil)
+        #expect(model.error == "확인 실패")
+        model.loadSchedules()
+        radio.reply(.schedules(snapshot))
+        model.updateSchedule(.remove(4))
+        radio.reply(.schedules(ScheduleSnapshot(items: [], clock: snapshot.clock)))
+        #expect(model.schedules?.items.isEmpty == true)
+        #expect(model.scheduleNotice != nil)
+        model.forget()
+        #expect(model.schedules == nil)
+    }
+
     @Test func previewIsIsolated() throws {
         let model = Switcher(radio: radio, defaults: defaults)
         model.preview()
@@ -140,6 +170,11 @@ struct SwitcherTests {
         model.send(.first, .off)
         model.send(.second, .on)
         model.readBattery()
+        model.loadSchedules()
+        model.updateSchedule(.put(Schedule(id: 0)))
+        model.syncClock()
+        model.loadSchedules()
+        #expect(model.schedules?.items == [Schedule(id: 0)])
         #expect(model.last[.first]?.power == .off)
         #expect(model.last[.second]?.power == .on)
         #expect(model.battery?.level == 82)
@@ -148,6 +183,10 @@ struct SwitcherTests {
         model.forget()
         #expect(model.device == nil)
         #expect(!model.demo)
+        model.preview()
+        model.loadSchedules()
+        #expect(model.schedules?.items == [])
+        #expect(radio.requests.isEmpty)
     }
 }
 
